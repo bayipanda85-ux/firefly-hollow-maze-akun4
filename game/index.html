@@ -5,13 +5,20 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Firefly Hollow — The Sunken Maze</title>
 <style>
-  html, body { margin: 0; height: 100%; overflow: hidden; background: #06110d; }
-  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
-  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #08131c;
+    display: grid; place-items: center;
+  }
+  #game { display: block; touch-action: none; cursor: pointer; }
+  /* Read aloud, never shown: the status line screen readers announce. */
+  #status {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip-path: inset(50%); white-space: nowrap;
+  }
 </style>
 </head>
 <body>
-<canvas id="game" aria-label="Firefly Hollow: a maze game. Move with WASD or arrow keys, gather three moon shards, keep your lantern lit, and reach the moon gate. Space sends an echo pulse."></canvas>
+<canvas id="game" aria-label="Firefly Hollow, a maze game. Move the lantern keeper with W A S D, arrow keys, or dragging. Gather three moon shards in each hollow to unseal the moon gate, keep the lantern fed with oil, and avoid the wardens. Space fires an echo pulse, P pauses, R restarts the hollow, M mutes."></canvas>
 <p id="status" role="status" aria-live="polite"></p>
 <script type="module" src="./src/main.js"></script>
 </body>
