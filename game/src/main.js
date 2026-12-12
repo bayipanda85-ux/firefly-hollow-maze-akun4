@@ -6,9 +6,11 @@
 // gates rise and sink on their own schedule, and the wardens — tall, pale
 // things that hate the light — hunt anything that wanders close.
 //
-// Controls: WASD / arrow keys or drag to move, Space for an echo pulse
-// (reveals the map around you and points at the nearest shard, at the cost
-// of lantern oil), P pause, R restart the hollow, M mute.
+// Controls: WASD / arrow keys or drag to move, Shift to dash (stamina),
+// Space for an echo pulse (reveals the map around you and plots a dotted
+// route to the nearest shard, at the cost of lantern oil), C to craft a
+// charm from 5 ember motes, P pause, R restart the hollow, M mute.
+// A wisp companion drifts at your shoulder, lighting the minimap as it goes.
 
 import {
   WALL, makeRng, seedFromText, shuffle, generateMaze, hasWall,
@@ -23,12 +25,19 @@ const FIELD = { x: 24, y: 88, w: 892, h: 608 };   // maze viewport
 const PANEL_X = 940;                   // right-hand panel (minimap + notes)
 const BEST_KEY = 'firefly-hollow.best';
 
+// Five biomes, each with its own palette: moss, reedwater teal, sinking
+// slate, violet warden-garden, and the ember-lit sunken heart.
 const LEVELS = [
-  { name: 'First Hollow', size: 11, par: 75, wardens: 1, tideGates: 1, oil: 4 },
-  { name: 'Reedwater', size: 13, par: 95, wardens: 1, tideGates: 2, oil: 5 },
-  { name: 'The Sinking Rows', size: 15, par: 120, wardens: 2, tideGates: 3, oil: 6 },
-  { name: 'Warden’s Garden', size: 17, par: 150, wardens: 2, tideGates: 4, oil: 7 },
-  { name: 'The Sunken Heart', size: 19, par: 185, wardens: 3, tideGates: 5, oil: 8 },
+  { name: 'First Hollow', biome: 'Mosslight', size: 11, par: 75, wardens: 1, tideGates: 1, oil: 4,
+    floor: ['#1b3d3a', '#1f4740'], wall: ['#1e5238', '#256544'], rim: 'rgba(150,230,160,0.42)', accent: '#b8f0a0' },
+  { name: 'Reedwater', biome: 'Reedwater Fen', size: 13, par: 95, wardens: 1, tideGates: 2, oil: 5,
+    floor: ['#173f4a', '#1a4a52'], wall: ['#1c5a4a', '#22705a'], rim: 'rgba(140,235,210,0.42)', accent: '#8ff0d8' },
+  { name: 'The Sinking Rows', biome: 'Slate Rows', size: 15, par: 120, wardens: 2, tideGates: 3, oil: 6,
+    floor: ['#22384c', '#274156'], wall: ['#2a4a5e', '#335a70'], rim: 'rgba(160,210,245,0.42)', accent: '#a8dcff' },
+  { name: 'Warden’s Garden', biome: 'Violet Garden', size: 17, par: 150, wardens: 2, tideGates: 4, oil: 7,
+    floor: ['#32284c', '#3a2f56'], wall: ['#46356b', '#53407e'], rim: 'rgba(215,180,255,0.45)', accent: '#e0b8ff' },
+  { name: 'The Sunken Heart', biome: 'Ember Heart', size: 19, par: 185, wardens: 3, tideGates: 5, oil: 8,
+    floor: ['#402a30', '#4a3034'], wall: ['#5e3830', '#70443a'], rim: 'rgba(255,190,140,0.48)', accent: '#ffc890' },
 ];
 
 const canvas = document.getElementById('game');
@@ -58,6 +67,9 @@ const game = {
   lastClear: null,        // stats for the level-clear screen
   shake: 0,
   hurtFlash: 0,
+  motes: 0,          // ember motes carried, spent on charms
+  charmsCrafted: 0,
+  motesGathered: 0,
 };
 
 function loadBest() {
@@ -125,6 +137,14 @@ function buildLevel(index) {
     && !taken.has(`${c.x},${c.y}`)), rng).slice(0, spec.oil);
   const oils = oilSpots.map((c) => ({ x: c.x, y: c.y, taken: false, phase: rng() * 6.28 }));
 
+  // Ember motes: small sparks scattered through the hollow. Five craft a charm.
+  const moteSpots = shuffle(cells.filter((c) => c.d >= 2
+    && !taken.has(`${c.x},${c.y}`)), rng).slice(0, 12 + index * 3);
+  const motes = moteSpots.map((c) => ({
+    x: c.x, y: c.y, taken: false, phase: rng() * 6.28,
+    ox: (rng() - 0.5) * 0.7, oy: (rng() - 0.5) * 0.7,
+  }));
+
   // Tide gates squat in carved passages away from the entrance.
   const passages = shuffle(listPassages(maze).filter((p) => {
     const d = Math.min(at({ x: p.ax, y: p.ay }), at({ x: p.bx, y: p.by }));
@@ -148,7 +168,7 @@ function buildLevel(index) {
   }));
 
   return {
-    spec, maze, tiles, start, gate, shards, oils, tideGates, wardens,
+    spec, maze, tiles, start, gate, shards, oils, motes, tideGates, wardens,
     player: {
       x: start.x * 2 + 1.5, y: start.y * 2 + 1.5,
       vx: 0, vy: 0, face: 1, walkPhase: 0, invulnerable: 0,
@@ -159,7 +179,12 @@ function buildLevel(index) {
     time: 0,
     steps: 0,
     explored: new Set(),
-    echo: { cooldown: 0, ringAt: -10, ringX: 0, ringY: 0, markerUntil: 0, marker: null },
+    echo: { cooldown: 0, ringAt: -10, ringX: 0, ringY: 0, markerUntil: 0, marker: null, route: [], routeUntil: 0 },
+    stamina: 100,
+    wisp: { x: start.x * 2 + 2.1, y: start.y * 2 + 1.1, phase: 0, trail: [] },
+    lanternCharmUntil: 0,
+    wardenSlowUntil: 0,
+    charmIndex: 0,
     particles: [],
     fireflies: Array.from({ length: 42 }, () => ({
       x: rng(), y: rng(), phase: rng() * 6.28, drift: 0.3 + rng() * 0.7,
@@ -176,6 +201,9 @@ function startRun() {
   game.hearts = 3;
   game.totalTime = 0;
   game.totalSteps = 0;
+  game.motes = 0;
+  game.charmsCrafted = 0;
+  game.motesGathered = 0;
   game.level = buildLevel(0);
   game.scoreAtLevelStart = 0;
   game.screen = 'playing';
@@ -285,6 +313,7 @@ addEventListener('keydown', (event) => {
   else if ((game.screen === 'over' || game.screen === 'win') && (key === 'enter' || key === 'r')) startRun();
   else if (game.screen === 'playing' && key === 'r') restartLevel();
   else if (game.screen === 'playing' && key === ' ') fireEcho();
+  else if (game.screen === 'playing' && key === 'c') craftCharm();
 });
 
 addEventListener('keyup', (event) => keys.delete(event.key.toLowerCase()));
@@ -371,7 +400,49 @@ function fireEcho() {
     : level.gate;
   level.echo.marker = { x: goal.x, y: goal.y, gate: targets.length === 0 };
   level.echo.markerUntil = level.time + 3.5;
+  // Route planner: plot the true walking route as a dotted trail.
+  level.echo.route = cellPath(level.maze, cell, goal, closedPassages(level))
+    || cellPath(level.maze, cell, goal) || [];
+  level.echo.routeUntil = level.time + 7;
+  say(targets.length > 0
+    ? `Echo route plotted: ${level.echo.route.length} cells to the nearest shard.`
+    : `Echo route plotted: ${level.echo.route.length} cells to the moon gate.`);
   audio.echo();
+}
+
+// Charm crafting: 5 ember motes become a rotating charm — lantern, warden
+// or echo — so gathering sparks is a real choice, not just score.
+function craftCharm() {
+  const level = game.level;
+  if (!level) return;
+  if (game.motes < 5) {
+    say(`Crafting needs 5 ember motes — you carry ${game.motes}.`);
+    return;
+  }
+  game.motes -= 5;
+  game.charmsCrafted += 1;
+  game.score += 60;
+  const kind = level.charmIndex % 3;
+  level.charmIndex += 1;
+  if (kind === 0) {
+    level.fuel = Math.min(100, level.fuel + 45);
+    level.lanternCharmUntil = level.time + 45;
+    say('Lantern Charm crafted: +45 oil, slower burn for 45s.');
+  } else if (kind === 1) {
+    level.wardenSlowUntil = level.time + 30;
+    say('Warden Charm crafted: wardens slowed 30% for 30s.');
+  } else {
+    level.echo.cooldown = 0;
+    const cell = cellOf(level.player);
+    for (let y = 0; y < level.spec.size; y++) {
+      for (let x = 0; x < level.spec.size; x++) {
+        if (Math.hypot(x - cell.x, y - cell.y) <= 8) level.explored.add(y * level.spec.size + x);
+      }
+    }
+    say('Echo Charm crafted: pulse ready, map revealed wide.');
+  }
+  burst(level, level.player.x, level.player.y, '#ffc890', 30, 3.2);
+  audio.shard();
 }
 
 function burst(level, x, y, color, count = 16, speed = 2.4) {
@@ -404,14 +475,19 @@ function update(dt) {
   const player = level.player;
 
   // Lantern: fuel drains, the light radius follows it down.
-  const drain = 100 / (95 - game.levelIndex * 7);
+  const drain = (100 / (95 - game.levelIndex * 7))
+    * (level.time < level.lanternCharmUntil ? 0.55 : 1);
   level.fuel = Math.max(0, level.fuel - drain * dt);
   level.echo.cooldown = Math.max(0, level.echo.cooldown - dt);
   player.invulnerable = Math.max(0, player.invulnerable - dt);
 
   // Movement, slower in the dark when the lantern has guttered out.
   const input = inputVector();
-  const speed = (level.fuel > 0 ? 4.7 : 3.6) * TILE / TILE; // tiles per second
+  const wantDash = (keys.has('shift')) && level.stamina > 1
+    && (input.x !== 0 || input.y !== 0);
+  if (wantDash) level.stamina = Math.max(0, level.stamina - 42 * dt);
+  else level.stamina = Math.min(100, level.stamina + 26 * dt);
+  const speed = (level.fuel > 0 ? 4.7 : 3.6) * (wantDash ? 1.62 : 1);
   const moving = input.x !== 0 || input.y !== 0;
   if (moving) {
     moveCircle(level, player, input.x * speed * dt, input.y * speed * dt, 0.3);
@@ -436,6 +512,23 @@ function update(dt) {
         level.explored.add(y * level.spec.size + x);
       }
     }
+  }
+
+  // Wisp companion: orbits the keeper's shoulder, trails sparkles, and
+  // paints the minimap cells it drifts over.
+  const wisp = level.wisp;
+  wisp.phase += dt * 2.6;
+  const wx = player.x + Math.cos(wisp.phase) * 0.85;
+  const wy = player.y + Math.sin(wisp.phase * 1.3) * 0.65 - 0.25;
+  wisp.x += (wx - wisp.x) * Math.min(1, dt * 5);
+  wisp.y += (wy - wisp.y) * Math.min(1, dt * 5);
+  wisp.trail.push({ x: wisp.x, y: wisp.y, age: 0 });
+  if (wisp.trail.length > 22) wisp.trail.shift();
+  for (const t of wisp.trail) t.age += dt;
+  const wispCell = cellOf(wisp);
+  if (wispCell.x >= 0 && wispCell.y >= 0
+    && wispCell.x < level.spec.size && wispCell.y < level.spec.size) {
+    level.explored.add(wispCell.y * level.spec.size + wispCell.x);
   }
 
   updateTideGates(level, dt);
@@ -504,9 +597,10 @@ function updateWardens(level, dt) {
       warden.path = path ? path.slice(1) : [];
     }
 
-    const speed = warden.chasing
+    const speed = (warden.chasing
       ? 3.55 + game.levelIndex * 0.16
-      : 2.1 + game.levelIndex * 0.1;
+      : 2.1 + game.levelIndex * 0.1)
+      * (level.time < level.wardenSlowUntil ? 0.7 : 1);
     let budget = speed * dt;
     while (budget > 0 && warden.path.length > 0) {
       const next = warden.path[0];
@@ -571,6 +665,20 @@ function checkPickups(level) {
       } else {
         say(`Moon shard ${level.shardsHeld} of 3.`);
       }
+    }
+  }
+  for (const mote of level.motes) {
+    if (!mote.taken
+      && Math.hypot(player.x - (mote.x * 2 + 1.5 + mote.ox),
+        player.y - (mote.y * 2 + 1.5 + mote.oy)) < 0.8) {
+      mote.taken = true;
+      game.motes += 1;
+      game.motesGathered += 1;
+      game.score += 15;
+      burst(level, mote.x * 2 + 1.5 + mote.ox, mote.y * 2 + 1.5 + mote.oy, '#ffc890', 10, 2);
+      say(game.motes >= 5
+        ? `Ember motes ${game.motes} — press C to craft a charm.`
+        : `Ember mote gathered (${game.motes}/5 for a charm).`);
     }
   }
   for (const oil of level.oils) {
@@ -699,7 +807,7 @@ function drawWorld(now) {
     for (let tx = minTx; tx <= maxTx; tx++) {
       if (level.tiles.solid[ty * level.tiles.dim + tx]) continue;
       const h = tileHash(level, tx, ty);
-      ctx.fillStyle = h < 0.5 ? '#16303a' : '#183642';
+      ctx.fillStyle = h < 0.5 ? level.spec.floor[0] : level.spec.floor[1];
       ctx.fillRect(sx(tx), sy(ty), TILE + 1, TILE + 1);
       if (h > 0.82) {
         ctx.fillStyle = 'rgba(140,200,230,0.20)';
@@ -718,6 +826,7 @@ function drawWorld(now) {
   }
 
   drawGate(level, sx, sy, now);
+  for (const mote of level.motes) if (!mote.taken) drawMote(mote, sx, sy, now);
   for (const oil of level.oils) if (!oil.taken) drawOil(oil, sx, sy, now);
   for (const shard of level.shards) if (!shard.taken) drawShard(shard, sx, sy, now);
   for (const gate of level.tideGates) drawTideGate(gate, sx, sy, now);
@@ -731,10 +840,10 @@ function drawWorld(now) {
       const y = sy(ty);
       ctx.fillStyle = '#0d241c';
       ctx.fillRect(x, y, TILE + 1, TILE + 1);
-      ctx.fillStyle = h < 0.5 ? '#173d2c' : '#1a4531';
+      ctx.fillStyle = h < 0.5 ? level.spec.wall[0] : level.spec.wall[1];
       roundRect(x + 2, y + 2, TILE - 4, TILE - 6, 9);
       ctx.fill();
-      ctx.fillStyle = 'rgba(120,190,130,0.30)';
+      ctx.fillStyle = level.spec.rim;
       roundRect(x + 5, y + 4, TILE - 10, 7, 4);
       ctx.fill();
       if (h > 0.78) {   // pale blossoms in the hedge
@@ -749,6 +858,7 @@ function drawWorld(now) {
 
   for (const warden of level.wardens) drawWarden(warden, sx, sy, now);
   drawKeeper(level, sx, sy, now);
+  drawWisp(level, cam, now);
 
   // Particles.
   for (const p of level.particles) {
@@ -835,6 +945,24 @@ function drawEchoFx(level, cam, now) {
     ctx.arc(x, y, 12 + age * 220, 0, Math.PI * 2);
     ctx.stroke();
   }
+  // Route planner trail: dotted path through the corridors.
+  if (echo.route.length > 1 && level.time < echo.routeUntil) {
+    const fade = Math.min(1, (echo.routeUntil - level.time) / 1.5);
+    echo.route.forEach((c, i) => {
+      if (i === 0) return;
+      const x = FIELD.x + (c.x * 2 + 1.5) * TILE - cam.x;
+      const y = FIELD.y + (c.y * 2 + 1.5) * TILE - cam.y;
+      const pulse = 0.55 + 0.45 * Math.sin(now * 6 - i * 0.7);
+      ctx.fillStyle = `rgba(155,231,255,${0.85 * fade * pulse})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = `rgba(255,255,255,${0.8 * fade})`;
+      ctx.beginPath();
+      ctx.arc(x, y, 2, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
   // Direction arrow toward the echoed target.
   if (echo.marker && level.time < echo.markerUntil && game.screen === 'playing') {
     const px = FIELD.x + level.player.x * TILE - cam.x;
@@ -857,6 +985,57 @@ function drawEchoFx(level, cam, now) {
     ctx.fill();
     ctx.restore();
   }
+}
+
+function drawMote(mote, sx, sy, now) {
+  const x = sx(mote.x * 2 + 1) + TILE / 2 + mote.ox * TILE;
+  const y = sy(mote.y * 2 + 1) + TILE / 2 + mote.oy * TILE
+    + Math.sin(now * 3 + mote.phase) * 3;
+  const glow = ctx.createRadialGradient(x, y, 1, x, y, 15);
+  glow.addColorStop(0, 'rgba(255,200,130,0.75)');
+  glow.addColorStop(1, 'rgba(255,160,80,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(x - 15, y - 15, 30, 30);
+  ctx.fillStyle = '#ffe2b0';
+  ctx.beginPath();
+  ctx.arc(x, y, 3.4, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawWisp(level, cam, now) {
+  const wisp = level.wisp;
+  for (const t of wisp.trail) {
+    const a = Math.max(0, 0.35 - t.age * 0.5);
+    if (a <= 0) continue;
+    ctx.fillStyle = `rgba(255,240,170,${a})`;
+    ctx.beginPath();
+    ctx.arc(FIELD.x + t.x * TILE - cam.x, FIELD.y + t.y * TILE - cam.y, 3, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  const x = FIELD.x + wisp.x * TILE - cam.x;
+  const y = FIELD.y + wisp.y * TILE - cam.y + Math.sin(now * 5) * 2.5;
+  const glow = ctx.createRadialGradient(x, y, 1, x, y, 26);
+  glow.addColorStop(0, 'rgba(255,246,190,0.95)');
+  glow.addColorStop(0.4, 'rgba(255,220,130,0.45)');
+  glow.addColorStop(1, 'rgba(255,220,130,0)');
+  ctx.fillStyle = glow;
+  ctx.fillRect(x - 26, y - 26, 52, 52);
+  // Little wings, flapping.
+  const flap = Math.sin(now * 22) * 5;
+  ctx.fillStyle = 'rgba(220,245,255,0.75)';
+  ctx.beginPath();
+  ctx.ellipse(x - 8, y - 3 - flap * 0.4, 8, 3.4, -0.6, 0, Math.PI * 2);
+  ctx.ellipse(x + 8, y - 3 - flap * 0.4, 8, 3.4, 0.6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fff8dc';
+  ctx.beginPath();
+  ctx.arc(x, y, 5.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#5a4a20';
+  ctx.beginPath();
+  ctx.arc(x - 1.8, y - 0.8, 0.9, 0, Math.PI * 2);
+  ctx.arc(x + 1.8, y - 0.8, 0.9, 0, Math.PI * 2);
+  ctx.fill();
 }
 
 function drawGate(level, sx, sy, now) {
@@ -1150,7 +1329,7 @@ function drawHud(now) {
   ctx.font = `500 13px ${FONT}`;
   ctx.fillStyle = '#9db8a8';
   ctx.fillText(level
-    ? `Hollow ${game.levelIndex + 1} of 5 · ${level.spec.name} · ${level.spec.size}×${level.spec.size}`
+    ? `Hollow ${game.levelIndex + 1}/5 · ${level.spec.biome} · ${level.spec.size}×${level.spec.size}`
     : 'The Sunken Maze', 24, 50);
 
   for (let i = 0; i < 3; i++) drawHeart(322 + i * 30, 30, i < game.hearts);
@@ -1234,7 +1413,7 @@ function drawPanel(now) {
 
   if (level) drawMinimap(level, now);
 
-  const baseY = FIELD.y + 338;
+  const baseY = FIELD.y + 330;
   ctx.font = `700 14px ${FONT}`;
   ctx.fillStyle = '#e8f2e4';
   ctx.fillText('Objective', PANEL_X + 18, baseY);
@@ -1249,7 +1428,7 @@ function drawPanel(now) {
   });
 
   // Echo readiness.
-  const echoY = baseY + 88;
+  const echoY = baseY + 80;
   ctx.font = `700 14px ${FONT}`;
   ctx.fillStyle = '#e8f2e4';
   ctx.fillText('Echo pulse', PANEL_X + 18, echoY);
@@ -1269,18 +1448,32 @@ function drawPanel(now) {
     PANEL_X + 18, echoY + 40);
 
   ctx.font = `500 12.5px ${FONT}`;
+  // Keeper's ledger: motes, charms, stamina, biome.
+  ctx.font = `700 14px ${FONT}`;
+  ctx.fillStyle = '#e8f2e4';
+  ctx.fillText('Keeper’s ledger', PANEL_X + 18, echoY + 56);
+  ctx.font = `500 12.5px ${FONT}`;
+  ctx.fillStyle = '#ffd9a0';
+  const ledger = level ? [
+    `Biome: ${level.spec.biome} · wisp companion`,
+    `Ember motes ${game.motes} · charms crafted ${game.charmsCrafted}`,
+    `Dash stamina ${Math.round(level.stamina)}% · motes found ${game.motesGathered}`,
+  ] : [];
+  ledger.forEach((line, i) => {
+    ctx.fillText(line, PANEL_X + 18, echoY + 74 + i * 16);
+  });
+  ctx.fillStyle = '#9db8a8';
   const controls = [
-    'WASD / arrows / drag — move',
-    'SPACE — echo pulse',
-    'P — pause · R — restart hollow',
-    'M — mute',
+    'WASD / drag — move · SHIFT — dash',
+    'SPACE — echo route · C — craft charm (5 motes)',
+    'P — pause · R — restart · M — mute',
   ];
   controls.forEach((line, i) => {
-    ctx.fillText(line, PANEL_X + 18, echoY + 62 + i * 18);
+    ctx.fillText(line, PANEL_X + 18, echoY + 124 + i * 16);
   });
 
   // Legend.
-  const legendY = FIELD.y + FIELD.h - 44;
+  const legendY = FIELD.y + FIELD.h - 24;
   ctx.fillStyle = '#9be7ff';
   ctx.save();
   ctx.translate(PANEL_X + 26, legendY);
@@ -1300,7 +1493,6 @@ function drawPanel(now) {
   ctx.fillText('shard', PANEL_X + 38, legendY);
   ctx.fillText('oil', PANEL_X + 104, legendY);
   ctx.fillText('warden', PANEL_X + 170, legendY);
-  ctx.fillText('pale arch = moon gate (the way out)', PANEL_X + 18, legendY + 24);
 }
 
 function drawMinimap(level, now) {
@@ -1357,6 +1549,19 @@ function drawMinimap(level, now) {
   }
   if (level.echo.marker && level.time < level.echo.markerUntil) {
     dot(level.echo.marker.x, level.echo.marker.y, '#ffffff', 3);
+  }
+  if (level.echo.route.length > 1 && level.time < level.echo.routeUntil) {
+    ctx.strokeStyle = 'rgba(155,231,255,0.9)';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    level.echo.route.forEach((c, i) => {
+      const x = ox + (c.x + 0.5) * cellPx;
+      const y = oy + (c.y + 0.5) * cellPx;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
   }
   for (const warden of level.wardens) {
     const wc = cellOf(warden);
@@ -1442,9 +1647,9 @@ function drawTitle(now) {
     'Gather them to unseal the moon gate — the way out —',
     'before your lantern gutters and the wardens find you.',
     '',
-    'WASD / arrows / drag to move · SPACE echo pulse',
-    'Oil bottles feed the lantern · tide gates rise and sink',
-    'P pause · R restart · M mute',
+    'WASD / drag to move · SHIFT dash · SPACE echo route',
+    'Gather ember motes, craft charms (C) · wisp at your shoulder',
+    'Five biomes · tide gates · wardens · P pause · M mute',
   ];
   lines.forEach((line, i) => ctx.fillText(line, cx, FIELD.y + 262 + i * 30));
 
@@ -1543,8 +1748,16 @@ function stageShot(kind) {
     const target = level.shards.find((s) => !s.taken);
     level.echo.marker = { x: target.x, y: target.y, gate: false };
     level.echo.markerUntil = 99;
+    level.echo.route = cellPath(level.maze, cellOf(level.player), target) || [];
+    level.echo.routeUntil = 99;
+    game.motes = 7;
+    game.charmsCrafted = 1;
+    game.motesGathered = 12;
+    level.stamina = 82;
+    level.wisp.x = level.player.x + 0.9;
+    level.wisp.y = level.player.y - 0.5;
     game.screen = 'playing';
-    say('Moon shard 1 of 3.');
+    say('Echo route plotted — ember motes 7, press C to craft.');
     return;
   }
   if (kind === 'deep') {
@@ -1559,6 +1772,11 @@ function stageShot(kind) {
     level.shards[0].taken = true;
     level.shards[1].taken = true;
     level.fuel = 34;
+    game.motes = 4;
+    game.charmsCrafted = 2;
+    game.motesGathered = 19;
+    level.wisp.x = level.player.x + 0.9;
+    level.wisp.y = level.player.y - 0.5;
     level.time = 104;
     level.steps = 213;
     exploreAround(level, 6);
