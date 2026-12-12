@@ -1,152 +1,201 @@
-// Firefly Hollow — maze generation and pathfinding.
-// A seeded recursive-backtracker carves a perfect maze, then a few extra
-// walls are knocked down so the swamp has loops to escape through.
-// Everything is deterministic per level seed, so a run is fair and the
-// screenshot scenes render the same maze every time.
+// Maze generation for Firefly Hollow.
+//
+// A level is a square of cells. Each cell stores a wall bitmask
+// (1 = north, 2 = east, 4 = south, 8 = west). Generation is a recursive
+// backtracker driven by a seeded PRNG, then a few extra walls are knocked
+// through so the swamp has loops to flee through instead of only dead ends.
+// Everything is deterministic for a given seed, which keeps the staged
+// screenshots and the daily-feeling runs reproducible.
 
-export function mulberry32(seed) {
-  let a = seed >>> 0;
+export const WALL = { N: 1, E: 2, S: 4, W: 8 };
+const DIRS = [
+  { dx: 0, dy: -1, wall: WALL.N, opposite: WALL.S },
+  { dx: 1, dy: 0, wall: WALL.E, opposite: WALL.W },
+  { dx: 0, dy: 1, wall: WALL.S, opposite: WALL.N },
+  { dx: -1, dy: 0, wall: WALL.W, opposite: WALL.E },
+];
+
+/** Small fast PRNG (mulberry32) so a seed always grows the same maze. */
+export function makeRng(seed) {
+  let state = (seed >>> 0) || 1;
   return function next() {
-    a = (a + 0x6d2b79f5) >>> 0;
-    let t = a;
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
     t = Math.imul(t ^ (t >>> 15), t | 1);
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-// Cell wall bits.
-export const WALL_N = 1;
-export const WALL_E = 2;
-export const WALL_S = 4;
-export const WALL_W = 8;
+/** Turn a word like "hollow-3" into a stable numeric seed. */
+export function seedFromText(text) {
+  let hash = 2166136261;
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
 
-const DIRS = [
-  { dx: 0, dy: -1, wall: WALL_N, opposite: WALL_S },
-  { dx: 1, dy: 0, wall: WALL_E, opposite: WALL_W },
-  { dx: 0, dy: 1, wall: WALL_S, opposite: WALL_N },
-  { dx: -1, dy: 0, wall: WALL_W, opposite: WALL_E },
-];
+export function shuffle(list, rng) {
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
 
-export function generateMaze(cols, rows, seed, loopChance = 0.09) {
-  const rand = mulberry32(seed);
-  const cells = new Uint8Array(cols * rows).fill(WALL_N | WALL_E | WALL_S | WALL_W);
-  const visited = new Uint8Array(cols * rows);
-  const stack = [[0, 0]];
-  visited[0] = 1;
+/**
+ * Grow a maze of `size` x `size` cells.
+ * Returns { size, walls } where walls is a Uint8Array of bitmasks.
+ */
+export function generateMaze(size, rng, loopChance = 0.09) {
+  const walls = new Uint8Array(size * size).fill(15);
+  const visited = new Uint8Array(size * size);
+  const stack = [{ x: 0, y: size - 1 }];
+  visited[(size - 1) * size] = 1;
+
   while (stack.length > 0) {
-    const [cx, cy] = stack[stack.length - 1];
+    const cell = stack[stack.length - 1];
     const options = [];
     for (const dir of DIRS) {
-      const nx = cx + dir.dx;
-      const ny = cy + dir.dy;
-      if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
-      if (!visited[ny * cols + nx]) options.push({ dir, nx, ny });
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+      if (!visited[ny * size + nx]) options.push({ dir, nx, ny });
     }
     if (options.length === 0) {
       stack.pop();
       continue;
     }
-    const pick = options[Math.floor(rand() * options.length)];
-    cells[cy * cols + cx] &= ~pick.dir.wall;
-    cells[pick.ny * cols + pick.nx] &= ~pick.dir.opposite;
-    visited[pick.ny * cols + pick.nx] = 1;
-    stack.push([pick.nx, pick.ny]);
+    const pick = options[Math.floor(rng() * options.length)];
+    walls[cell.y * size + cell.x] &= ~pick.dir.wall;
+    walls[pick.ny * size + pick.nx] &= ~pick.dir.opposite;
+    visited[pick.ny * size + pick.nx] = 1;
+    stack.push({ x: pick.nx, y: pick.ny });
   }
-  // Knock down a few interior walls: loops make warden dodges possible.
-  for (let y = 0; y < rows; y++) {
-    for (let x = 0; x < cols; x++) {
-      if (x + 1 < cols && rand() < loopChance) {
-        cells[y * cols + x] &= ~WALL_E;
-        cells[y * cols + x + 1] &= ~WALL_W;
-      }
-      if (y + 1 < rows && rand() < loopChance) {
-        cells[y * cols + x] &= ~WALL_S;
-        cells[(y + 1) * cols + x] &= ~WALL_N;
+
+  // Knock a few extra passages through so chases have escape loops.
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      for (const dir of [DIRS[1], DIRS[2]]) {
+        const nx = x + dir.dx;
+        const ny = y + dir.dy;
+        if (nx >= size || ny >= size) continue;
+        if (walls[y * size + x] & dir.wall && rng() < loopChance) {
+          walls[y * size + x] &= ~dir.wall;
+          walls[ny * size + nx] &= ~dir.opposite;
+        }
       }
     }
   }
-  return { cols, rows, cells, rand };
+  return { size, walls };
 }
 
-export function neighbours(maze, x, y) {
-  const out = [];
-  const walls = maze.cells[y * maze.cols + x];
-  for (const dir of DIRS) {
-    if (walls & dir.wall) continue;
-    const nx = x + dir.dx;
-    const ny = y + dir.dy;
-    if (nx < 0 || ny < 0 || nx >= maze.cols || ny >= maze.rows) continue;
-    out.push([nx, ny]);
-  }
-  return out;
+export function hasWall(maze, x, y, wall) {
+  return (maze.walls[y * maze.size + x] & wall) !== 0;
 }
 
-// Breadth-first distances from (sx, sy); -1 where unreachable.
-export function bfsDistances(maze, sx, sy) {
-  const dist = new Int32Array(maze.cols * maze.rows).fill(-1);
-  const queue = [[sx, sy]];
-  dist[sy * maze.cols + sx] = 0;
+/**
+ * Breadth-first distances (in cells) from a start cell.
+ * `blocked` is an optional Set of "x,y>x,y" passage keys treated as shut
+ * (closed tide gates), so wardens path around them.
+ */
+export function cellDistances(maze, start, blocked = null) {
+  const { size } = maze;
+  const dist = new Int32Array(size * size).fill(-1);
+  const queue = [start];
+  dist[start.y * size + start.x] = 0;
   for (let head = 0; head < queue.length; head++) {
-    const [x, y] = queue[head];
-    for (const [nx, ny] of neighbours(maze, x, y)) {
-      if (dist[ny * maze.cols + nx] === -1) {
-        dist[ny * maze.cols + nx] = dist[y * maze.cols + x] + 1;
-        queue.push([nx, ny]);
-      }
+    const cell = queue[head];
+    const d = dist[cell.y * size + cell.x];
+    for (const dir of DIRS) {
+      if (hasWall(maze, cell.x, cell.y, dir.wall)) continue;
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+      if (dist[ny * size + nx] !== -1) continue;
+      if (blocked && blocked.has(passageKey(cell.x, cell.y, nx, ny))) continue;
+      dist[ny * size + nx] = d + 1;
+      queue.push({ x: nx, y: ny });
     }
   }
   return dist;
 }
 
-// Shortest cell path from (sx, sy) to (tx, ty), inclusive; [] if none.
-export function bfsPath(maze, sx, sy, tx, ty) {
-  const prev = new Int32Array(maze.cols * maze.rows).fill(-2);
-  const queue = [[sx, sy]];
-  prev[sy * maze.cols + sx] = -1;
+/** Shortest cell path from `from` to `to` (inclusive), or null. */
+export function cellPath(maze, from, to, blocked = null) {
+  const { size } = maze;
+  if (from.x === to.x && from.y === to.y) return [{ ...from }];
+  const prev = new Int32Array(size * size).fill(-2);
+  prev[from.y * size + from.x] = -1;
+  const queue = [from];
   for (let head = 0; head < queue.length; head++) {
-    const [x, y] = queue[head];
-    if (x === tx && y === ty) break;
-    for (const [nx, ny] of neighbours(maze, x, y)) {
-      if (prev[ny * maze.cols + nx] === -2) {
-        prev[ny * maze.cols + nx] = y * maze.cols + x;
-        queue.push([nx, ny]);
+    const cell = queue[head];
+    for (const dir of DIRS) {
+      if (hasWall(maze, cell.x, cell.y, dir.wall)) continue;
+      const nx = cell.x + dir.dx;
+      const ny = cell.y + dir.dy;
+      if (nx < 0 || ny < 0 || nx >= size || ny >= size) continue;
+      if (prev[ny * size + nx] !== -2) continue;
+      if (blocked && blocked.has(passageKey(cell.x, cell.y, nx, ny))) continue;
+      prev[ny * size + nx] = cell.y * size + cell.x;
+      if (nx === to.x && ny === to.y) {
+        const path = [];
+        let at = ny * size + nx;
+        while (at !== -1) {
+          path.push({ x: at % size, y: Math.floor(at / size) });
+          at = prev[at];
+        }
+        return path.reverse();
+      }
+      queue.push({ x: nx, y: ny });
+    }
+  }
+  return null;
+}
+
+/** Canonical key for the passage between two neighbouring cells. */
+export function passageKey(ax, ay, bx, by) {
+  return ax < bx || (ax === bx && ay < by)
+    ? `${ax},${ay}>${bx},${by}`
+    : `${bx},${by}>${ax},${ay}`;
+}
+
+/**
+ * Expand cells into a tile grid for collision and drawing.
+ * Tiles are (2*size+1) square: cell centres sit on odd coordinates,
+ * carved passages on the tiles between them, everything else is solid.
+ */
+export function buildTiles(maze) {
+  const dim = maze.size * 2 + 1;
+  const solid = new Uint8Array(dim * dim).fill(1);
+  for (let y = 0; y < maze.size; y++) {
+    for (let x = 0; x < maze.size; x++) {
+      solid[(2 * y + 1) * dim + (2 * x + 1)] = 0;
+      if (!hasWall(maze, x, y, WALL.E) && x + 1 < maze.size) {
+        solid[(2 * y + 1) * dim + (2 * x + 2)] = 0;
+      }
+      if (!hasWall(maze, x, y, WALL.S) && y + 1 < maze.size) {
+        solid[(2 * y + 2) * dim + (2 * x + 1)] = 0;
       }
     }
   }
-  if (prev[ty * maze.cols + tx] === -2) return [];
-  const path = [];
-  let at = ty * maze.cols + tx;
-  while (at !== -1) {
-    path.push([at % maze.cols, Math.floor(at / maze.cols)]);
-    at = prev[at];
-  }
-  return path.reverse();
+  return { dim, solid };
 }
 
-// The `count` cells farthest (by maze distance) from the start, spread out
-// so moon shards do not cluster in one corner.
-export function farthestCells(maze, sx, sy, count, minDistance) {
-  const dist = bfsDistances(maze, sx, sy);
-  const ranked = [];
-  for (let y = 0; y < maze.rows; y++) {
-    for (let x = 0; x < maze.cols; x++) {
-      const d = dist[y * maze.cols + x];
-      if (d >= minDistance) ranked.push({ x, y, d });
+/** All carved passages between cells, as {ax, ay, bx, by, tx, ty} tile spots. */
+export function listPassages(maze) {
+  const out = [];
+  for (let y = 0; y < maze.size; y++) {
+    for (let x = 0; x < maze.size; x++) {
+      if (x + 1 < maze.size && !hasWall(maze, x, y, WALL.E)) {
+        out.push({ ax: x, ay: y, bx: x + 1, by: y, tx: 2 * x + 2, ty: 2 * y + 1 });
+      }
+      if (y + 1 < maze.size && !hasWall(maze, x, y, WALL.S)) {
+        out.push({ ax: x, ay: y, bx: x, by: y + 1, tx: 2 * x + 1, ty: 2 * y + 2 });
+      }
     }
   }
-  ranked.sort((a, b) => b.d - a.d);
-  const chosen = [];
-  for (const cell of ranked) {
-    if (chosen.length >= count) break;
-    if (chosen.every((c) => Math.abs(c.x - cell.x) + Math.abs(c.y - cell.y) >= 4)) {
-      chosen.push(cell);
-    }
-  }
-  // Top up without the spread rule if the maze is small.
-  for (const cell of ranked) {
-    if (chosen.length >= count) break;
-    if (!chosen.includes(cell)) chosen.push(cell);
-  }
-  return chosen;
+  return out;
 }
